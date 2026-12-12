@@ -21057,9 +21057,9 @@ int main(int argc, char** argv) {
         if (spill.persistent()) quiet_spill = [&] {
             if (live_ok && !live.empty() && (!use_mtp || mtp_first || stages.empty())) {
 #ifdef STRATA_WITH_LOOP
-                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
+                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached, ss, {},
 #else
-                ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
+                ParkSource src{live, live_imgs, checks, cvec_cached, lora_cached, ss, {},
 #endif
                                use_mtp ? &mtp.kv_state() : nullptr, nullptr, true, ""};
                 spill_source(src, "quiet session", false, true);
@@ -22182,7 +22182,6 @@ int main(int argc, char** argv) {
 #else
             auto parked = conversations.best(ids, req_imgs, want_cvec, want_lora);   // (B: found again if RAM entries go to make room for an SSD read)
 #endif
-#endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
@@ -22702,7 +22701,6 @@ int main(int argc, char** argv) {
 #else
                 const bool drops_all = incoming.has_value() || stream_pending || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
                                        want_lora != lora_cached;
-#endif
 #endif
                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);

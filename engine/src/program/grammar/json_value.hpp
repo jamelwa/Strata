@@ -18,32 +18,17 @@ struct JsonValue {
     std::vector<JsonValue> items;                           ///< Array
     std::vector<std::pair<std::string, JsonValue>> members; ///< Object, in source order
 
+    JsonValue();
+    ~JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(const JsonValue&);
+    JsonValue& operator=(JsonValue&&) noexcept;
+
     bool is(Type t) const { return type == t; }
-    const JsonValue* get(const std::string& key) const {
-        for (const auto& m : members) if (m.first == key) return &m.second;
-        return nullptr;
-    }
+    const JsonValue* get(const std::string& key) const;
     /// Compact JSON text, as a grammar constant for this value.
-    std::string dump() const {
-        switch (type) {
-            case Type::Null: return "null";
-            case Type::Bool: return b ? "true" : "false";
-            case Type::Number: return s;
-            case Type::String: return quote(s);
-            case Type::Array: {
-                std::string o = "[";
-                for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
-                return o + "]";
-            }
-            case Type::Object: {
-                std::string o = "{";
-                for (size_t i = 0; i < members.size(); ++i)
-                    o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
-                return o + "}";
-            }
-        }
-        return "null";
-    }
+    std::string dump() const;
     static std::string quote(const std::string& in) {
         std::string o = "\"";
         for (unsigned char c : in) {
@@ -69,6 +54,39 @@ struct JsonValue {
         return o + "\"";
     }
 };
+
+inline JsonValue::JsonValue() = default;
+inline JsonValue::~JsonValue() = default;
+inline JsonValue::JsonValue(const JsonValue&) = default;
+inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
+inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
+inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+inline const JsonValue* JsonValue::get(const std::string& key) const {
+    for (const auto& m : members) if (m.first == key) return &m.second;
+    return nullptr;
+}
+
+inline std::string JsonValue::dump() const {
+    switch (type) {
+        case Type::Null: return "null";
+        case Type::Bool: return b ? "true" : "false";
+        case Type::Number: return s;
+        case Type::String: return quote(s);
+        case Type::Array: {
+            std::string o = "[";
+            for (size_t i = 0; i < items.size(); ++i) o += (i ? "," : "") + items[i].dump();
+            return o + "]";
+        }
+        case Type::Object: {
+            std::string o = "{";
+            for (size_t i = 0; i < members.size(); ++i)
+                o += (i ? "," : "") + quote(members[i].first) + ":" + members[i].second.dump();
+            return o + "}";
+        }
+    }
+    return "null";
+}
 
 class JsonReader {
 public:
