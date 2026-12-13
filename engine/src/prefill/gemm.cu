@@ -195,11 +195,12 @@ struct HipLtCallKey {
     int n;
     int k;
     int ldy;
+    int ldb;
     uint32_t beta_bits;
 
     bool operator<(const HipLtCallKey& other) const {
-        return std::tie(type, n, k, ldy, t, beta_bits) <
-               std::tie(other.type, other.n, other.k, other.ldy, other.t, other.beta_bits);
+        return std::tie(type, n, k, ldy, ldb, t, beta_bits) <
+               std::tie(other.type, other.n, other.k, other.ldy, other.ldb, other.t, other.beta_bits);
     }
 };
 
@@ -497,11 +498,12 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 }
 
 HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipblaslt::InputType type, int t,
-                                       int n, int k, int ldy, float beta) {
+                                       int n, int k, int ldy, float beta, int ldx = 0) {
     uint32_t beta_bits = 0;
     static_assert(sizeof(beta_bits) == sizeof(beta));
     std::memcpy(&beta_bits, &beta, sizeof(beta));
-    const HipLtCallKey key{type, t, n, k, ldy, beta_bits};
+    const int ldb = ldx > k ? ldx : k;
+    const HipLtCallKey key{type, t, n, k, ldy, ldb, beta_bits};
     const auto cached = state.cache.find(key);
     if (cached != state.cache.end()) return cached->second;
 
@@ -510,15 +512,15 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     const auto* row = state.table.closest(type, n, k, ldy, t);
     if (!row) {
         if (verbose) {
-            std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d\n",
-                         type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
+            std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d ldb=%d\n",
+                         type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy, ldb);
         }
         return state.cache.emplace(key, resolved).first->second;
     }
 
     HipLtDescriptors desc;
     const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
-    if (!desc.init(input_type, t, n, k, ldy)) {
+    if (!desc.init(input_type, t, n, k, ldy, ldb)) {
         return state.cache.emplace(key, resolved).first->second;
     }
 
@@ -576,7 +578,7 @@ int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::Input
                            int64_t ldy, float beta) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n) return -1;
-    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
+    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, 0);
     if (!resolved.supported || resolved.workspace_bytes > state->workspace_bytes) return -1;
     auto algo = resolved.algo;
     return hipblaslt_ext::getIndexFromAlgo(algo);
@@ -590,7 +592,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
         ldy < n) {
         return false;
     }
-    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
+    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, (int) ldx);
     if (!resolved.supported) {
         ++state->fallbacks;
         state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
@@ -638,7 +640,8 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     auto* mutable_state = static_cast<HipLtState*>(opaque_state);
     uint32_t beta_bits = 0;
     std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
-    auto cached = mutable_state->cache.find(HipLtCallKey{type, (int) t, (int) n, (int) k, (int) ldy, beta_bits});
+    const int ldb = (int) ldx > (int) k ? (int) ldx : (int) k;
+    auto cached = mutable_state->cache.find(HipLtCallKey{type, (int) t, (int) n, (int) k, (int) ldy, ldb, beta_bits});
     if (cached != mutable_state->cache.end()) cached->second.supported = false;
     ++mutable_state->fallbacks;
     mutable_state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
