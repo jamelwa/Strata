@@ -116,6 +116,9 @@ uint64_t lora_device_bytes(const std::vector<LoraLayerHost>& layers);
 /// the device has it; no host sync); a longer eager call runs two tiled
 /// products through a per-stream scratch grown on demand.
 void lora_apply(int64_t layer, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
+/// Fused pair of projections sharing the same input `x` (e.g. QSA K and V in decode/verify).
+void lora_apply_pair(int64_t layer0, int64_t layer1, const float* x, int64_t ldx, int64_t n,
+                     float* y0, int64_t ldy0, float* y1, int64_t ldy1, void* stream);
 /// The same with x as FP16 bits (the prompt path's gated attention, `attn_h`).
 void lora_apply_f16(int64_t layer, const uint16_t* x, int64_t ldx, int64_t n, float* y, int64_t ldy, void* stream);
 

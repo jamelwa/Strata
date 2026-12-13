@@ -3247,8 +3247,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   LoopTarget::kQsaV, n, cs);
                 }
 #endif
-                strata::kernels::lora_apply(lk, xm, N, n, kcur_ + tb * NKV * HD, NKV * HD, cs);   // --lora
-                strata::kernels::lora_apply(lv, xm, N, n, vcur_ + tb * NKV * HD, NKV * HD, cs);   // --lora
+                strata::kernels::lora_apply_pair(lk, lv, xm, N, n, kcur_ + tb * NKV * HD, NKV * HD,
+                                                 vcur_ + tb * NKV * HD, NKV * HD, cs);   // --lora
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)

@@ -1270,10 +1270,12 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
 if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
     if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
-    try { strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnK, layer), x, 0, 1, b.kcur, 0, stream); }   // --lora
-    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
-
-    try { strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnV, layer), x, 0, 1, b.vcur, 0, stream); }   // --lora
+    try {
+        strata::kernels::lora_apply_pair(
+            strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnK, layer),
+            strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnV, layer),
+            x, 0, 1, b.kcur, 0, b.vcur, 0, stream);
+    }   // --lora
     catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
