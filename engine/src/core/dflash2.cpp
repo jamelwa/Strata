@@ -870,7 +870,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             df2_select(hsel_, topval_, toptok_,
                        reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                        reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                       rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+                       rank_, eff_draft, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                        nullptr, d_meta_ + 17, d_meta_ + 32);
         if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
@@ -1296,6 +1296,9 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
                     if (ring_bf16_)
                         kernels::df2_kv_ring_bf16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), pos_r, cb->rt,
                                                   static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                    else if (kv_f16_)
+                        kernels::df2_kv_ring_f16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), pos_r, cb->rt,
+                                                 static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                     else
                         kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), pos_r, cb->rt,
                                              static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
