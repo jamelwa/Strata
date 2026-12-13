@@ -21502,6 +21502,7 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     lora_cached = image.lora;
+                    lora_cached = image.lora;
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
@@ -22369,14 +22370,24 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             auto build_spill_limits = [&](strata::core::SessionReadLimits& limits, std::string& why,
-                                          [[maybe_unused]] bool staged = false) {
+                                          [[maybe_unused]] bool staged = false,
+                                          uint64_t max_tokens_cap = 0,
+                                          uint64_t max_checkpoints_cap = UINT64_MAX,
+                                          uint64_t* out_metadata_bytes = nullptr) {
+                const uint64_t tok_lim = max_tokens_cap > 0
+                    ? std::min<uint64_t>(max_tokens_cap, (uint64_t) o.max_context)
+                    : (uint64_t) o.max_context;
+                const uint64_t ck_lim = max_checkpoints_cap != UINT64_MAX
+                    ? max_checkpoints_cap
+                    : (uint64_t) std::max(o.prompt_cache, 1);
                 if (!strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) return false;
+                        tok_lim, ck_lim, why)) return false;
                 uint64_t metadata_bytes = 0;
 #ifdef STRATA_SESSION_SHA256
                 if (staged && !strata::core::conversation_stream_host_bytes(limits, metadata_bytes, why))
                     return false;
 #endif
+                if (out_metadata_bytes) *out_metadata_bytes = metadata_bytes;
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 pools_budget.shrink((size_t) -1);
                 limits.cancelled = [&] { return stop_req.load(); };
@@ -22395,8 +22406,13 @@ int main(int argc, char** argv) {
             };
             bool stream_pending = false;
             bool stream_installed = false;
+            struct StagedSpillGuard {
+                strata::core::ConversationSpill* s = nullptr;
+                ~StagedSpillGuard() { if (s) s->guard(0); }
+            } staged_spill_guard;
 #ifdef STRATA_SESSION_SHA256
             size_t stream_tokens = 0;
+            size_t stream_checkpoints = 0;
             uint64_t stream_bytes = 0;
 #endif
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
@@ -22411,10 +22427,19 @@ int main(int argc, char** argv) {
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id &&
                     spill.persistent() && (!use_mtp || !multi_gpu) && strata::core::conversation_stream_enabled() &&
                     std::getenv("STRATA_CKPT_REREAD") == nullptr && std::getenv("STRATA_SNAPSHOT_VERIFY") == nullptr) {
-                    stream_pending = from_ssd = true;
-                    stream_tokens = sp_entry->live.ids.size();
-                    stream_bytes = sp_entry->bytes;
-                    taken = sp;
+                    spill.guard(sp.serial);
+                    staged_spill_guard.s = &spill;
+                    const auto guarded_entry = spill.find(sp.serial);
+                    if (guarded_entry) {
+                        stream_pending = from_ssd = true;
+                        stream_tokens = guarded_entry->live.ids.size();
+                        stream_checkpoints = guarded_entry->checkpoints.size();
+                        stream_bytes = guarded_entry->bytes;
+                        taken = sp;
+                    } else {
+                        staged_spill_guard.s = nullptr;
+                        spill.guard(0);
+                    }
                 } else if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id && use_mtp &&
                            strata::core::conversation_stream_enabled()) {
                     // Explicit staged MTP never silently switches to a whole-file host image.
@@ -22981,11 +23006,61 @@ int main(int argc, char** argv) {
                 ConversationStreamStats stats;
                 ConversationRestore result = ConversationRestore::transfer_failed;
                 std::string why;
-                try {
+                if (!spill.find(taken.serial)) {
+                    why = "it left the SSD tier meanwhile";
+                } else try {
                     SessionReadLimits staged_limits;
+                    uint64_t staged_meta_bytes = 0;
+                    if (build_spill_limits(staged_limits, why, true, (uint64_t) stream_tokens,
+                                           (uint64_t) stream_checkpoints, &staged_meta_bytes)) {
+                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                        // conversation_stream_host_bytes() already includes max_blocks * block_bytes slab headroom.
+                        const uint64_t preflight_need = staged_meta_bytes;
+                        std::optional<strata::core::HostMemoryReading> mem;
+                        auto room = [&] {
+                            mem = strata::core::sample_host_memory();
+                            return strata::core::conversation_memory_admit(
+                                mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
+                                preflight_need, floor);
+                        };
+                        if (!room()) {
+                            size_t freed = 0;
+                            if (spill_writer) { spill_writer->wait_idle(); spill_reclaim(); }
+                            pools_budget.shrink((size_t) -1);
+                            if (conversations.retained_bytes() > 0) freed += conversations.take_reuse().bytes();
+                            strata::core::release_free_heap();
+                            strata::core::EvictForRam r;
+                            r.fits = room();
+                            if (!r.fits) {
+                                const uint64_t need_total = preflight_need > UINT64_MAX - floor
+                                    ? UINT64_MAX : preflight_need + floor;
+                                r = strata::core::evict_for_ram(
+                                    room, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes();
+                                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                                        if (spill_writer) { spill_writer->wait_idle(); spill_reclaim(); }
+                                        pools_budget.shrink((size_t) -1);
+                                        strata::core::release_free_heap();
+                                        return b;
+                                    },
+                                    conversations.slots(), need_total, (uint64_t) conversations.evictable_bytes());
+                            }
+                            if (freed > 0 || r.evicted > 0) {
+                                std::fprintf(stderr, "strata serve: conversation cache: made room for staged SSD restore of %zu tokens "
+                                                     "(%llu MiB): %zu MiB of retained K/V released, %zu parked conversation%s evicted "
+                                                     "from RAM; %s\n",
+                                             stream_tokens, (unsigned long long) (staged_meta_bytes >> 20), freed >> 20, r.evicted,
+                                             r.evicted == 1 ? "" : "s",
+                                             r.fits ? "reading it" : ("still short (" + ram_note(mem) + ")").c_str());
+                            }
+                        }
+                    }
                     // Check the budget before any slab allocation, then recheck in the reader before parsing.
-                    if (build_spill_limits(staged_limits, why, true) && staged_limits.admit(0, why)) {
-                        if (kvg_ensure((int64_t) stream_tokens + 256, kv_quiesce)) {
+                    if (why.empty() && staged_limits.admit(0, why)) {
+                        if (!spill.find(taken.serial)) {
+                            why = "it left the SSD tier meanwhile";
+                        } else if (kvg_ensure((int64_t) stream_tokens + 256, kv_quiesce)) {
                             result = conversation_snapshot_stream(ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 stream_tokens, taken.live ? 0 : (size_t) taken.tokens,
                                 [&](SessionReadTarget& target, SavedConversation& out, std::string& e) {
@@ -22995,7 +23070,9 @@ int main(int argc, char** argv) {
                             if (!use_mtp && result == ConversationRestore::transfer_failed &&
                                 stats.pinned_bytes == 0 && !stop_req.load()) {
                                 SessionReadLimits limits;
-                                if (build_spill_limits(limits, why) && spill.take_serial(taken.serial, *spill_id, limits, image, why))
+                                if (build_spill_limits(limits, why, false, (uint64_t) stream_tokens,
+                                                       (uint64_t) stream_checkpoints) &&
+                                    spill.take_serial(taken.serial, *spill_id, limits, image, why))
                                     result = conversation_snapshot_restore(image, ss, g, (const QsaState*) nullptr, why);
                                 if (result == ConversationRestore::restored) stats.backend = "sync allocation fallback";
                             }
@@ -23015,6 +23092,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
                     loop_key_cached = image.loop_key;
 #endif
+                    lora_cached = image.lora;
                     resume = taken.tokens;
                     from_live = taken.live;
                     lent_slot = -1;

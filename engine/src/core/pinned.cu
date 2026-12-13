@@ -523,6 +523,12 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
     const bool user_no_thp = no_thp != nullptr && no_thp[0] != '0';
     const bool skip_thp_request = arena_skip_thp_request(no_thp, thp_mode == "always", arena_no_thp_flag().load(std::memory_order_relaxed));
+#ifdef MADV_NOHUGEPAGE
+    // Explicitly prevent khugepaged/compaction from collapsing or migrating KFD-registered arena pages even when host THP=always.
+    if (user_no_thp || (no_thp == nullptr && arena_no_thp_flag().load(std::memory_order_relaxed))) {
+        (void) madvise(p, bytes, MADV_NOHUGEPAGE);
+    }
+#endif
     // STRATA_ARENA_THP_SLACK=1: #2126's free-block check below wants the arena + 2 GiB of free 2 MiB blocks, not half the arena
     const bool thp_slack = arena_thp_slack_on(std::getenv("STRATA_ARENA_THP_SLACK"));
     if (thp_slack) {
