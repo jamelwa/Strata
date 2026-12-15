@@ -6632,6 +6632,10 @@ int main(int argc, char** argv) {
     const int64_t mtp_drafter_mib =
         !o.mtp.empty() ? strata::core::MtpDrafter::reserve_mib(o.mtp, strata::program::stage_reserve::kDrafterMib)
                        : strata::program::stage_reserve::kDrafterMib;
+    // Publish native RoPE / QSA indexer flags before split_walk's early session_bytes() calls so
+    // STRATA_ROPE_TABLE_SKIP=1 estimates agree with the actual session allocation.
+    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
+    strata::kernels::native_rope_set_enabled(o.native_rope);
     if (multi_gpu && split_auto && !trim_user_asked && !split_devs.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr &&
         !(std::getenv("STRATA_STAGE_TRIM") != nullptr && std::string(std::getenv("STRATA_STAGE_TRIM")) == "0") &&
         std::getenv("STRATA_SPLIT_EARLY_OFF") == nullptr && spill_discrete_gpu()) {
@@ -6908,8 +6912,6 @@ int main(int argc, char** argv) {
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -8724,11 +8726,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (strata::core::qsa_kv_host_lazy())
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, lazy host K/V "
+                                     "pinned to %lld cells (%.2f GiB of %.2f GiB reserved)\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (long long) strata::core::qsa_kv_host_pinned_cells(),
+                             (double) strata::core::qsa_kv_host_lazy_pinned_bytes() / 1073741824.0,
+                             (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+            else
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -9099,10 +9110,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
-        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        auto release_bslot_tail = [&](size_t keep_n) {
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                auto& v = bslot_ss[k];
+                if (v.size() <= keep_n) continue;
+                const strata::core::OnDevice on_r(k == 0 ? 0 : stages[k - 1]->dev);
+                for (size_t b = keep_n; b < v.size(); ++b) {
+                    if (!v[b] || v[b]->qsa_states == nullptr) continue;
+                    for (int64_t j = 0; j < v[b]->qsa_alloc; ++j)
+                        strata::core::qsa_kv_host_release(v[b]->qsa_states[v[b]->qsa_ord0 + j]);
+                }
+                v.resize(keep_n);
+            }
+        };
+        release_bslot_tail((size_t) std::max(0, fit));   // the same count on every stage
         if (fit < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+            release_bslot_tail(0);
             bslot_ss.clear();
             o.batch = 0;
         } else {
@@ -9110,7 +9135,7 @@ int main(int argc, char** argv) {
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
-                for (auto& v : bslot_ss) v.resize((size_t) n);
+                release_bslot_tail((size_t) std::max(0, n));
                 fit = n;
             }
             o.batch = fit;
@@ -12942,6 +12967,10 @@ int main(int argc, char** argv) {
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
+        if (strata::core::qsa_kv_host_lazy() &&
+            !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells)))
+            return false;
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
@@ -13701,6 +13730,158 @@ int main(int argc, char** argv) {
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
+#if defined(__linux__)
+    // Opt-in STRATA_EVICT_VRAM_PAGE_CACHE=1|auto (#9059): after GPU expert caches finish uploading, evict
+    // the Linux host page-cache pages backing VRAM-resident GGUF/pack byte ranges via madvise(MADV_DONTNEED)
+    // + posix_fadvise(POSIX_FADV_DONTNEED) (clean-room pattern credited to MIT PcificLtd/perence flat_image.rs).
+    // Works for both --mmap-experts (FileExpertSource) and default ArenaExpertSource, plus dense pack files.
+    // Frees 15-27+ GiB of host page cache for RAM-resident PLE tables (--ple-io ram) and cgroup-v2 memory limits
+    // with zero impact on GPU VRAM contents (0-ULP).
+    if (const char* ev_env = std::getenv("STRATA_EVICT_VRAM_PAGE_CACHE");
+        ev_env != nullptr && ev_env[0] != '\0' && std::strcmp(ev_env, "0") != 0 && srcp != nullptr) {
+        const bool is_auto = std::strcmp(ev_env, "auto") == 0;
+        const auto mem_before = strata::core::sample_host_memory(strata::core::MemoryProbePaths{}, 0);
+        auto read_meminfo_kb = [](const char* key) -> uint64_t {
+            std::ifstream mf("/proc/meminfo");
+            std::string line;
+            const size_t klen = std::strlen(key);
+            while (std::getline(mf, line)) {
+                if (line.compare(0, klen, key) == 0 && line.size() > klen && line[klen] == ':') {
+                    return std::strtoull(line.c_str() + klen + 1, nullptr, 10) * 1024ull;
+                }
+            }
+            return 0;
+        };
+        const uint64_t cached_before = read_meminfo_kb("Cached");
+        const uint64_t avail_before = read_meminfo_kb("MemAvailable");
+        const uint64_t ple_need = ple_table.table_bytes();
+        // In auto mode, trigger when under a finite cgroup limit or when honest available RAM is tight
+        // relative to the PLE table + working headroom (< max(48 GiB, 2*PLE + 8 GiB)).
+        const uint64_t auto_thresh = std::max<uint64_t>(48ull << 30, ple_need * 2 + (8ull << 30));
+        const bool cgroup_bounded = mem_before.has_value() && mem_before->source == strata::core::MemorySource::cgroup;
+        const bool should_evict = !is_auto || cgroup_bounded ||
+                                  (mem_before.has_value() && mem_before->available < auto_thresh) ||
+                                  (avail_before > 0 && avail_before < auto_thresh);
+        if (should_evict) {
+            const auto ev_t0 = Clock::now();
+            auto in_vram = [&](int64_t l, int64_t e) -> bool {
+                if (xcache.slot_of(l, e) != strata::core::kNotResident) return true;
+                for (const auto& st : stages) {
+                    if (st->cache.slot_of(l, e) != strata::core::kNotResident) return true;
+                }
+                return false;
+            };
+            bool all_in_vram = true;
+            for (int64_t l = 0; l < g.n_layers && all_in_vram; ++l)
+                for (int64_t e = 0; e < g.n_expert && all_in_vram; ++e)
+                    if (!in_vram(l, e)) all_in_vram = false;
+
+            uint64_t n_ranges = 0;
+            uint64_t evicted = 0;
+            if (srcp == &src) {
+                evicted += src.evict_vram_resident_page_cache(
+                    [&](int64_t l, int64_t e) -> bool { return !in_vram(l, e); },
+                    &n_ranges);
+            } else {
+                // Default ArenaExpertSource: evict the underlying GGUF/experts.bin file page-cache spans
+                // for VRAM-resident experts using coalesced posix_fadvise(DONTNEED).
+                const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                if (page > 0 && lay.native && !o.native_preset.empty() && lay.gguf_off.size() == (size_t) (3 * g.n_layers)) {
+                    const size_t cut = o.native_preset.find_last_of("/\\");
+                    const std::string dir = cut == std::string::npos ? std::string() : o.native_preset.substr(0, cut + 1);
+                    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> by_file;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const auto& fm = lay.fmt[(size_t) l];
+                        const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
+                        for (int64_t e = 0; e < g.n_expert; ++e) {
+                            if (!in_vram(l, e)) continue;
+                            for (int r = 0; r < 3; ++r) {
+                                const size_t idx = (size_t) (3 * l + r);
+                                const std::string path = (lay.gguf_file.size() > idx && !lay.gguf_file[idx].empty())
+                                                             ? dir + lay.gguf_file[idx] : o.native_preset;
+                                const uint64_t off = lay.gguf_off[idx] + (uint64_t) e * per[r];
+                                by_file[path].push_back({off, per[r]});
+                            }
+                        }
+                    }
+                    for (auto& [path, spans] : by_file) {
+                        const int ffd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (ffd < 0) continue;
+                        std::sort(spans.begin(), spans.end());
+                        std::vector<std::pair<uint64_t, uint64_t>> merged;
+                        for (const auto& sp : spans) {
+                            if (!merged.empty() && sp.first <= merged.back().first + merged.back().second) {
+                                const uint64_t end = std::max(merged.back().first + merged.back().second, sp.first + sp.second);
+                                merged.back().second = end - merged.back().first;
+                            } else {
+                                merged.push_back(sp);
+                            }
+                        }
+                        for (const auto& sp : merged) {
+                            const uint64_t a = (sp.first + page - 1) & ~(page - 1);
+                            const uint64_t b = (sp.first + sp.second) & ~(page - 1);
+                            if (b <= a) continue;
+                            (void) posix_fadvise(ffd, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+                            evicted += (b - a);
+                            ++n_ranges;
+                        }
+                        ::close(ffd);
+                    }
+                }
+            }
+            // Evict dense.bin (100% uploaded to GPU weight arena), and when all experts are VRAM-resident
+            // also evict the remaining non-expert pages (dense/head/header) of native_dense_gguf.
+            auto evict_whole_file = [&](const std::string& p) {
+                if (p.empty()) return;
+                const int dfd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+                if (dfd >= 0) {
+                    struct stat dst{};
+                    if (::fstat(dfd, &dst) == 0 && dst.st_size > 0) {
+                        (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+                        evicted += (uint64_t) dst.st_size;
+                        ++n_ranges;
+                    }
+                    ::close(dfd);
+                }
+            };
+            if (!o.pack.empty()) evict_whole_file(o.pack + "/dense.bin");
+            if (all_in_vram) {
+                for (const std::string& ndp : o.native_dense_gguf) {
+                    if (ndp.empty()) continue;
+                    const int dfd = ::open(ndp.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+                        ::close(dfd);
+                        ++n_ranges;
+                    }
+                }
+            }
+            const double ev_ms = std::chrono::duration<double, std::milli>(Clock::now() - ev_t0).count();
+            const uint64_t cached_after = read_meminfo_kb("Cached");
+            const uint64_t avail_after = read_meminfo_kb("MemAvailable");
+            const auto mem_after = strata::core::sample_host_memory(strata::core::MemoryProbePaths{}, 0);
+            constexpr double GiB = 1073741824.0;
+            std::fprintf(stderr,
+                         "strata generate: STRATA_EVICT_VRAM_PAGE_CACHE=%s: evicted %.2f GiB across %llu coalesced ranges "
+                         "in %.1f ms (/proc/meminfo Cached %.2f -> %.2f GiB, MemAvailable %.2f -> %.2f GiB",
+                         ev_env, (double) evicted / GiB, (unsigned long long) n_ranges, ev_ms,
+                         (double) cached_before / GiB, (double) cached_after / GiB,
+                         (double) avail_before / GiB, (double) avail_after / GiB);
+            if (mem_before.has_value() && mem_after.has_value()) {
+                std::fprintf(stderr, ", %s avail %.2f -> %.2f GiB",
+                             strata::core::memory_source_name(mem_after->source),
+                             (double) mem_before->available / GiB, (double) mem_after->available / GiB);
+            }
+            std::fprintf(stderr, ")\n");
+        } else {
+            constexpr double GiB = 1073741824.0;
+            std::fprintf(stderr,
+                         "strata generate: STRATA_EVICT_VRAM_PAGE_CACHE=auto: skipped (MemAvailable %.1f GiB >= %.1f GiB threshold, unbounded cgroup)\n",
+                         (double) avail_before / GiB, (double) auto_thresh / GiB);
+        }
+    }
+#endif
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
@@ -19730,6 +19911,15 @@ int main(int argc, char** argv) {
                 }
                 for (int a = 0; a < A; ++a) first[a] = active[a];
             }
+            if (strata::core::qsa_kv_host_lazy()) {
+                int64_t max_pos = 0;
+                for (int t = 0; t < S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) pos[t]);
+                if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                    !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
+                    std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
+                    return false;
+                }
+            }
             // The verifier's commit updates the host PLE hash for every row. Keep the idle slots' hash unchanged.
             std::vector<std::array<int32_t, 2>> idle_prev;
             if (fixed) {
@@ -20970,6 +21160,15 @@ int main(int argc, char** argv) {
                         idle_prev[(size_t) t] = {p[0], p[1]};
                     }
                 }
+                if (strata::core::qsa_kv_host_lazy()) {
+                    int64_t max_pos = 0;
+                    for (int t = 0; t < G.S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) G.pos[t]);
+                    if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                        !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
+                        std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
+                        return false;
+                    }
+                }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
@@ -21507,9 +21706,11 @@ int main(int argc, char** argv) {
                         refuse(err);
                         continue;
                     }
-                    // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
+                    // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
-                        refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
+                        refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
+                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
+                               strata::core::SessionError::memory);
                         continue;
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
@@ -22061,10 +22262,17 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             auto kv_quiesce = adapt_quiesce;
-            if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
+            if (kvg.on || strata::core::qsa_kv_host_lazy()) {   // the elastic K/V or the lazy host copy: this prompt's cells
+                int64_t kv_need_cells = n;
+                if (strata::core::qsa_kv_host_lazy()) {
+                    for (const CoReq& c : co_set)
+                        if (static_cast<int64_t>(c.ids.size()) > kv_need_cells)
+                            kv_need_cells = static_cast<int64_t>(c.ids.size());
+                }
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
-                if (!kvg_ensure(n + 256, kv_quiesce)) {
-                    std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
+                if (!kvg_ensure(kv_need_cells + 256, kv_quiesce)) {
+                    std::printf("ERR the K/V cannot grow to this prompt: %s\n",
+                                kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     std::fflush(stdout);
                     return 1;
                 }
@@ -22778,7 +22986,10 @@ int main(int argc, char** argv) {
 #else
                 conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
 #endif
-                stages.empty() && o.batch == 0 && !kvg.on) {
+                stages.empty() && o.batch == 0 && !kvg.on &&
+                (!strata::core::qsa_kv_host_lazy() ||
+                 strata::core::qsa_kv_host_ensure(
+                     std::min<int64_t>(o.max_context, (int64_t) incoming->live.ids.size() + 256)))) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
                     double t0 = rtl::on() ? rtl::mono_ms() : -1.0;   // STRATA_REQ_TIMELINE: the exchange is the park and the restore in one
@@ -22986,7 +23197,8 @@ int main(int argc, char** argv) {
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (strata::core::conversation_park_vram_release_all() == 0 ||
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
+                std::printf("ERR the K/V cannot grow to the parked conversation: %s\n",
+                            kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                 return 1;
             }
             if (borrow) {
@@ -23263,14 +23475,42 @@ int main(int argc, char** argv) {
             live_ok = false;   // until this request has finished, the session is in between
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
+            // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
+            static const bool kv_hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
             if (kvg.on) {
                 kv_quiesce();
-                // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
-                static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
+                if (!kvg_trim(n + 256, kv_hold_on ? conversations.longest_tokens() + 256 : 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
+                }
+            }
+            // STRATA_KV_HOST_SHRINK=1: reclaim pinned host K/V steps past this prompt (or longest parked conversation
+            // when STRATA_KV_GROW_HOLD=1). Skipped with batch slots because g_kv_lazy spans every session.
+            if (strata::core::qsa_kv_host_shrink_on() && bslot_ss.empty()) {
+                const int64_t keep = std::max<int64_t>(n + 256, kv_hold_on ? conversations.longest_tokens() + 256 : 0);
+                if (strata::core::qsa_kv_host_shrinkable(keep) > 0) {
+                    const cudaError_t sync0 = cudaDeviceSynchronize();
+                    if (sync0 != cudaSuccess) {
+                        std::printf("ERR synchronizing before K/V host shrink: %s\n", cudaGetErrorString(sync0));
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on(st->dev);
+                        const cudaError_t synck = cudaDeviceSynchronize();
+                        if (synck != cudaSuccess) {
+                            std::printf("ERR synchronizing stage CUDA%d before K/V host shrink: %s\n", st->dev,
+                                        cudaGetErrorString(synck));
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                    }
+                    if (strata::core::qsa_kv_host_shrink(keep) < 0) {
+                        std::printf("ERR the K/V host copy could not be pinned again after a shrink\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
@@ -25768,6 +26008,9 @@ int main(int argc, char** argv) {
                     if (A.ready && !A.fl && A.fr < pl_nf && !doomed) {
                         const int st = A.fr;
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; continue; }
+                        if (strata::core::qsa_kv_host_lazy() && A.p + A.T + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                            !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, A.p + A.T + 64)))
+                            return die("the K/V cannot grow: no pinned RAM is left");
                         if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
@@ -25785,6 +26028,9 @@ int main(int argc, char** argv) {
                     if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
                         const int st = B.fr;
                         if (st > 0 || (B.go && B.p + B.T <= o.max_context)) {
+                            if (strata::core::qsa_kv_host_lazy() && B.p + B.T + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                                !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, B.p + B.T + 64)))
+                                return die("the K/V cannot grow: no pinned RAM is left");
                             if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                             PlSnap& sn = pl_snaps[(size_t) st];
                             cudaStream_t cs = pl_stream[(size_t) st];
@@ -26478,10 +26724,12 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
-                // the elastic K/V: the window's cells and the drafter's beyond them
-                if (kvg.on && p + T + 64 > kvg.cells &&
+                // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
+                if (((kvg.on && p + T + 64 > kvg.cells) ||
+                     (strata::core::qsa_kv_host_lazy() && p + T + 64 > strata::core::qsa_kv_host_pinned_cells())) &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
-                    std::printf("ERR the K/V cannot grow: no VRAM is left\n");
+                    std::printf("ERR the K/V cannot grow: %s\n",
+                                kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     return 1;
                 }
                 tr("window", p, T);

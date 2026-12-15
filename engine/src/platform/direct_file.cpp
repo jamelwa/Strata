@@ -17,9 +17,14 @@
 #define NOMINMAX
 #include <windows.h>
 #else
+#include <cstdio>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+#include <liburing.h>
+#include <sys/eventfd.h>
+#endif
 #endif
 
 namespace strata::platform {
@@ -311,6 +316,36 @@ struct DirectFile::Impl {
     std::deque<Completion> done;
     bool stop = false;
     std::vector<std::thread> pool;
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    bool uring_on = false;
+    bool fixed_file = false;
+    int wake_fd = -1;
+    uint64_t wake_buf = 0;
+    int pending_sqes = 0;
+    struct io_uring ring{};
+
+    static bool uring_env() {
+        static const bool on = [] {
+            const char* e = std::getenv("STRATA_DIRECT_URING");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        return on;
+    }
+
+    void arm_wake() {
+        io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+        if (!sqe) {
+            io_uring_submit(&ring);
+            pending_sqes = 0;
+            sqe = io_uring_get_sqe(&ring);
+        }
+        if (sqe) {
+            io_uring_prep_read(sqe, wake_fd, &wake_buf, sizeof(wake_buf), 0);
+            io_uring_sqe_set_data64(sqe, DirectFile::WAKE_TAG);
+            ++pending_sqes;
+        }
+    }
+#endif
 
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
@@ -354,12 +389,43 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    if (Impl::uring_env()) {
+        if (io_uring_queue_init(256, &impl_->ring, 0) == 0) {
+            impl_->wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (impl_->wake_fd >= 0) {
+                impl_->uring_on = true;
+                impl_->pending_sqes = 0;
+                impl_->fixed_file = (io_uring_register_files(&impl_->ring, &impl_->fd, 1) == 0);
+                impl_->arm_wake();
+                io_uring_submit(&impl_->ring);
+                impl_->pending_sqes = 0;
+                std::fprintf(stderr, "DirectFile: STRATA_DIRECT_URING=1 active (io_uring qd=256%s)\n",
+                             impl_->fixed_file ? ", fixed_file" : "");
+                return true;
+            }
+            io_uring_queue_exit(&impl_->ring);
+        }
+    }
+#endif
     const int n = io_threads(16);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }
 
 void DirectFile::close() {
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    if (impl_->uring_on) {
+        io_uring_queue_exit(&impl_->ring);
+        impl_->uring_on = false;
+        impl_->fixed_file = false;
+        impl_->pending_sqes = 0;
+    }
+    if (impl_->wake_fd >= 0) {
+        ::close(impl_->wake_fd);
+        impl_->wake_fd = -1;
+    }
+#endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
@@ -378,6 +444,29 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         err = "DirectFile: unaligned request";
         return false;
     }
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    if (impl_->uring_on) {
+        io_uring_sqe* sqe = io_uring_get_sqe(&impl_->ring);
+        if (!sqe) {
+            io_uring_submit(&impl_->ring);
+            impl_->pending_sqes = 0;
+            sqe = io_uring_get_sqe(&impl_->ring);
+            if (!sqe) {
+                err = "DirectFile: io_uring SQ full";
+                return false;
+            }
+        }
+        io_uring_prep_read(sqe, impl_->fixed_file ? 0 : impl_->fd, buffer, length, (uint64_t) offset);
+        if (impl_->fixed_file) sqe->flags |= IOSQE_FIXED_FILE;
+        io_uring_sqe_set_data64(sqe, tag);
+        ++impl_->pending_sqes;
+        if (impl_->pending_sqes >= 32) {
+            io_uring_submit(&impl_->ring);
+            impl_->pending_sqes = 0;
+        }
+        return true;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
@@ -387,12 +476,63 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 void DirectFile::wake() {
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    if (impl_->uring_on) {
+        const uint64_t one = 1;
+        const ssize_t w = ::write(impl_->wake_fd, &one, sizeof(one));
+        (void) w;
+        return;
+    }
+#endif
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     impl_->cv_done.notify_all();
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+#if defined(__linux__) && defined(STRATA_SESSION_URING)
+    if (impl_->uring_on) {
+        if (impl_->pending_sqes > 0) {
+            io_uring_submit(&impl_->ring);
+            impl_->pending_sqes = 0;
+        }
+        if (max <= 0) return 0;
+        const unsigned cap = (unsigned) std::min(max, 64);
+        io_uring_cqe* cqes[64];
+        unsigned got = io_uring_peek_batch_cqe(&impl_->ring, cqes, cap);
+        if (got == 0 && timeout_ms != 0) {
+            io_uring_cqe* cqe = nullptr;
+            int r = 0;
+            if (timeout_ms < 0) {
+                r = io_uring_wait_cqe(&impl_->ring, &cqe);
+            } else {
+                __kernel_timespec ts{};
+                ts.tv_sec = timeout_ms / 1000;
+                ts.tv_nsec = (long long) (timeout_ms % 1000) * 1000000LL;
+                r = io_uring_wait_cqe_timeout(&impl_->ring, &cqe, &ts);
+            }
+            if (r == 0) got = io_uring_peek_batch_cqe(&impl_->ring, cqes, cap);
+        }
+        bool rearm = false;
+        for (unsigned i = 0; i < got; ++i) {
+            const uint64_t tag = io_uring_cqe_get_data64(cqes[i]);
+            const int res = cqes[i]->res;
+            if (tag == WAKE_TAG) {
+                rearm = true;
+                out[i] = Completion{WAKE_TAG, 0, true};
+            } else {
+                out[i] = Completion{tag, res < 0 ? 0u : (uint32_t) res, res >= 0};
+            }
+        }
+        if (got > 0) io_uring_cq_advance(&impl_->ring, got);
+        if (rearm) {
+            impl_->arm_wake();
+            io_uring_submit(&impl_->ring);
+            impl_->pending_sqes = 0;
+        }
+        return (int) got;
+    }
+#endif
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
         auto ready = [&] { return !impl_->done.empty(); };
