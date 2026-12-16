@@ -819,6 +819,22 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
 
+// #2409 follow-up (PR #9992): allocate this thread's stream now rather than at the first restore.
+bool conversation_copy_stream_prewarm(int device) {
+    int cur = -1;
+    const cudaError_t q = cudaGetDevice(&cur);
+    if (q != cudaSuccess || device < 0 || cur != device) return false;
+    cudaStream_t s = nullptr;
+    const cudaError_t e = conversation_detail::private_stream(s);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata: conversation copy stream prewarm on device %d failed (%s); the first restore will"
+                             " allocate its own or re-read the prompt\n", device, cudaGetErrorString(e));
+        return false;
+    }
+    (void) s;
+    return true;
+}
+
 #ifdef STRATA_SESSION_SHA256
 bool conversation_stream_enabled() {
     const char* mode = std::getenv("STRATA_SESSION_READ");

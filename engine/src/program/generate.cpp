@@ -18866,6 +18866,12 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        // PR #9992: create this thread's conversation copy stream now, before the first request restores from SSD
+        if (!o.serve || stages.empty()) {
+            int rdev = 0;
+            if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
+                std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
+        }
         std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
                     grammar_vocab ? " grammar" : "");   // : "grammar" = --grammar on, a request's grammar=<JSON> is enforced (absent: upstream's line)
         std::fflush(stdout);
@@ -27864,6 +27870,31 @@ int main(int argc, char** argv) {
             }
             drain_cv.notify_one();
             drain_watchdog.join();
+        }
+        // PR #9992: flush any remaining RAM-parked conversations to SSD on QUIT when --conversation-spill-persist is on
+        if (o.conversation_spill_persist && spill.persistent()) {
+            size_t flushed = 0;
+            (void) park_current(0);
+#if !defined(STRATA_GPU_METAL)
+            for (size_t b = 0; b < bs.size(); ++b) {
+                BSlot& sl = bs[b];
+                if (!sl.cached || sl.img) continue;
+                if (!conversations.wants((int64_t) sl.ids.size())) continue;
+                park_slot((int) b);
+            }
+#endif
+            if (spill_writer) {
+                spill_writer->wait_idle();
+                spill_reclaim();
+            }
+            while (conversations.size() > 0) {
+                strata::core::SavedConversation img = conversations.take(0);
+                if (!img.stage_images.empty()) continue;
+                if (spill_write(img, "the engine is ending") != 0) ++flushed;
+            }
+            if (flushed > 0)
+                std::fprintf(stderr, "strata serve: conversation cache: flushed %zu conversation%s to SSD (%s)\n",
+                             flushed, flushed == 1 ? "" : "s", spill.dir().string().c_str());
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)

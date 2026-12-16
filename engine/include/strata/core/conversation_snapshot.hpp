@@ -156,6 +156,8 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 /// thread has one for the card or a finished thread left one in the pool. A restore writes into buffers that exist
 /// already; a new stream is the one thing it can allocate (see program/conv_cache.hpp restore_fits).
 bool conversation_copy_stream_ready(int device);
+/// #2409 follow-up (PR #9992): create this thread's copy stream on `device` now instead of at the first restore.
+bool conversation_copy_stream_prewarm(int device);
 // Prepared only for an exclusive, host-authoritative whole-session take.
 // The incoming image remains untouched until all ranges and allocations pass.
 struct ConversationKvSwapLayer {
